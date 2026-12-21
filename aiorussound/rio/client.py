@@ -159,6 +159,9 @@ class RussoundRIOClient:
 
     async def _connect_handler(self, res):
         handler_tasks = set()
+        # Set only after a successful connection, so it is true here only when
+        # this pass is a reconnection.
+        is_reconnect = self._attempt_reconnection
         try:
             self._do_state_update = False
             async with asyncio.timeout(TIMEOUT):
@@ -187,10 +190,17 @@ class RussoundRIOClient:
                     if controller:
                         self.controllers[controller_id] = controller
 
+            if is_reconnect:
+                await self._restore_subscriptions()
+
             self._do_state_update = True
             self._attempt_reconnection = True
             if not res.done():
                 res.set_result(True)
+            if is_reconnect:
+                # Listeners mark themselves unavailable on the CONNECTION
+                # callback sent when the connection drops; tell them it is back.
+                await self.do_state_update_callbacks(CallbackType.CONNECTION)
             handler_tasks.add(asyncio.create_task(self._keep_alive()))
             await asyncio.wait(handler_tasks, return_when=asyncio.FIRST_COMPLETED)
         except Exception as ex:
@@ -336,6 +346,23 @@ class RussoundRIOClient:
                 _LOGGER.warning("Keep alive request to the Russound device timed out")
                 break
         _LOGGER.debug("Ending keep alive task to attempt reconnection")
+
+    async def _restore_subscriptions(self) -> None:
+        """Restore state handling on a new connection after a reconnect.
+
+        WATCH subscriptions belong to a connection, so they are sent again.
+        The reconnect also replaces the controllers with new ones that have
+        no zones, so zones and sources are rebuilt from the cached state.
+        """
+        for branch in list(self._subscriptions):
+            try:
+                await self.request(f"WATCH {branch} ON")
+            except CommandError:
+                _LOGGER.warning("Failed to restore subscription to %s", branch)
+        if "C" in self.state:
+            await self._async_handle_zone()
+        if "S" in self.state:
+            await self._async_handle_source()
 
     async def subscribe(self, callback: Any, branch: str) -> None:
         self._subscriptions[branch] = callback
